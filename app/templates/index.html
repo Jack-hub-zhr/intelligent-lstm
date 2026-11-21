@@ -1,0 +1,218 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"/>
+<title>LSTM Atelier — 看得见的学习网络</title>
+<meta name="description" content="A bilingual character-level LSTM you can watch, and correct."/>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml"/>
+<link rel="stylesheet" href="/static/app.css"/>
+</head>
+<body class="view-using">
+
+<div class="grain"></div>
+<canvas id="runfield"></canvas>
+
+<header class="chrome">
+  <div class="brand">
+    <span class="mark">LSTM</span>
+    <span class="name">Atelier <em>／ 中英</em></span>
+  </div>
+
+  <nav class="switch" id="switch" role="tablist" aria-label="mode">
+    <button data-view="using" class="on" role="tab" aria-selected="true">USING</button>
+    <button data-view="training" role="tab" aria-selected="false">TRAINING</button>
+    <span class="rail" id="rail"></span>
+  </nav>
+
+  <span class="spacer"></span>
+
+  <div class="statline">
+    <i class="dot" id="pulse"></i>
+    <span id="statusText">CONNECTING</span>
+    <span class="hide-s" id="paramText">·</span>
+  </div>
+</header>
+
+<main class="stage">
+
+  <!-- ============================ USING ============================ -->
+  <section id="view-using" class="view on">
+    <div class="layout">
+      <aside class="telemetry">
+        <div class="vt">CHAR-LEVEL / 2-LAYER</div>
+        <dl>
+          <div><dt>GENERATIONS</dt><dd class="num" id="tGen">0</dd></div>
+          <div><dt>VOCAB</dt><dd class="num" id="tVocab">—</dd></div>
+          <div><dt>PARAMS</dt><dd class="num" id="tParams">—</dd></div>
+          <div><dt>UPDATES</dt><dd class="num" id="tUpd">0</dd></div>
+        </dl>
+        <hr/>
+        <div class="vt" style="color:var(--faint)">RUN FIELD IS LIVE<br/>BEHIND THIS PANEL</div>
+      </aside>
+
+      <div class="thread-wrap">
+        <div class="kicker">
+          <span>DIALOGUE · 实时推理</span>
+        </div>
+
+        <div class="thread" id="thread">
+          <div class="empty" id="empty">
+            <h2>你输入的每个字，<br/>都会被网络<i>逐字</i>读一遍。</h2>
+            <p>
+              这里不是调用远端大模型。屏幕背后是一个 2 层字符级 LSTM —— 参数只有
+              <span id="emptyParams">—</span>，在免费 512MB 实例上以纯 numpy 逐 token 前向。
+              背景那层模糊的影像，就是它此刻的运行过程：字符概率、门控值、隐状态范数。
+            </p>
+            <div class="seeds">
+              <button data-seed="什么是城市交通？">什么是城市交通？</button>
+              <button data-seed="为什么气候变化对城市影响这么大？">为什么气候影响城市？</button>
+              <button data-seed="What is machine learning?">What is machine learning?</button>
+              <button data-seed="训练一个语言模型最难的部分是什么？">最难的部分是什么？</button>
+            </div>
+          </div>
+        </div>
+
+        <form class="composer" id="chatForm" autocomplete="off">
+          <div class="row">
+            <textarea id="msg" rows="1" placeholder="写一句话，或贴一段文字…" maxlength="400"></textarea>
+            <button class="send" id="sendBtn" type="submit">SEND</button>
+          </div>
+          <div class="hint">
+            <span>ENTER ↵ 发送</span><span>SHIFT ↵ 换行</span><span id="hintMode">中文 / English 自动识别</span>
+          </div>
+        </form>
+      </div>
+
+      <aside class="telemetry" style="text-align:right;padding-right:4px">
+        <div class="vt">PARAMETER TRACE</div>
+        <dl>
+          <div><dt>LAST TOKENS</dt><dd class="num" id="tToks">—</dd></div>
+          <div><dt>LATENCY</dt><dd class="num" id="tMs">—</dd></div>
+          <div><dt>MEAN P</dt><dd class="num" id="tP">—</dd></div>
+          <div><dt>ENTROPY</dt><dd class="num" id="tEnt">—</dd></div>
+        </dl>
+        <hr/>
+        <div class="vt" style="color:var(--faint)">CLICK REVEAL TO<br/>INSPECT THE RUN</div>
+      </aside>
+    </div>
+
+    <button class="reveal" id="revealBtn"><i class="led"></i>REVEAL RUN</button>
+  </section>
+
+  <!-- =========================== TRAINING =========================== -->
+  <section id="view-training" class="view">
+    <div class="tr-head">
+      <div class="kicker"><span>TRAINING · 两种训练</span></div>
+      <h1>一边是<i>我提前烤好的</i>底子，<br/>一边是你现在写下的答案。</h1>
+      <p>
+        预训练权重来自 1500 篇中文长文 + 1500 篇英文长文 + 3600 组对话，全部在离线机器上训练完成后导出为 npz。
+        右侧是用户训练：模型先回答，你再写出正确答案，服务端用冻结的隐状态对输出投影做一次真实的梯度更新，
+        并把这条纠错写进持久化记忆。它真的会因此改变下一次回答。
+      </p>
+    </div>
+
+    <div class="tr-grid">
+      <div class="panel">
+        <h3>PRE-TRAIN <span>已完成的预训练</span></h3>
+
+        <div class="statgrid">
+          <div><dt>PARAMETERS</dt><dd id="pParams">—<small>M</small></dd></div>
+          <div><dt>VOCAB</dt><dd id="pVocab">—<small>chars</small></dd></div>
+          <div><dt>VAL LOSS</dt><dd id="pVal">—</dd></div>
+          <div><dt>VAL PPL</dt><dd id="pPpl">—</dd></div>
+        </div>
+
+        <p class="arch" id="archText">Embedding → LSTM(2) → Linear</p>
+
+        <div class="curve">
+          <svg id="lossCurve" viewBox="0 0 600 120" preserveAspectRatio="none"></svg>
+          <span class="cap">VAL LOSS / STEP</span>
+        </div>
+        <div class="legend">
+          <span><i style="background:var(--mint)"></i>val</span>
+          <span><i style="background:var(--amber)"></i>train</span>
+          <span id="curveNote"></span>
+        </div>
+
+        <div class="corpus" id="corpusStats">
+          <div><span>中文长文 / zh articles</span><b id="cz">—</b></div>
+          <div><span>英文长文 / en articles</span><b id="ce">—</b></div>
+          <div><span>对话样本 / dialogue pairs</span><b id="cd">—</b></div>
+          <div><span>训练字符 / stream</span><b id="cs">—</b></div>
+        </div>
+
+        <div class="note">
+          <b>关于重训：</b>预训练是离线产物（scripts/train_lstm.py）。免费实例只有 512MB 内存与 0.1 CPU，
+          不适合在线上重训；如需更新底模，在本地或 Colab 跑完后替换 model/lstm_weights.npz 即可。
+        </div>
+      </div>
+
+      <div class="panel side">
+        <h3>USER TRAINING <span id="updCount">0 updates</span></h3>
+
+        <div class="step"><b>01</b><span>先向网络提问，看它现在怎么答</span></div>
+        <div class="askrow">
+          <input id="trainQ" placeholder="例如：什么是注意力机制？"/>
+          <button class="mini" id="askBtn">TRY</button>
+        </div>
+        <div class="answerbox" id="modelAnswer"><span class="tag">MODEL OUTPUT</span><i style="color:var(--faint)">尚未提问</i></div>
+
+        <div class="step"><b>02</b><span>写下你的正确答案 —— 它会立刻学</span></div>
+        <textarea class="correctbox" id="correctA" placeholder="在这里写下你认为正确的回答…"></textarea>
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-top:11px">
+          <span class="legend" style="gap:0"><span id="corrLen">0 字</span></span>
+          <button class="mini" id="trainBtn" style="border-color:rgba(231,163,62,.45);color:var(--amber)">提交纠正 / TRAIN</button>
+        </div>
+
+        <div class="delta" id="delta">
+          <div><dt>LOSS BEFORE</dt><dd id="dBefore">—</dd></div>
+          <div class="down"><dt>LOSS AFTER</dt><dd id="dAfter">—</dd></div>
+          <div><dt>PERPLEXITY</dt><dd id="dPpl">—</dd></div>
+        </div>
+
+        <div class="step" style="margin-top:22px"><b>03</b><span>改进后的回答（同一问题重新生成）</span></div>
+        <div class="answerbox" id="afterAnswer"><span class="tag">AFTER TRAINING</span><i style="color:var(--faint)">等待一次纠正</i></div>
+
+        <div class="hist" id="hist"></div>
+
+        <div class="note">
+          <b>持久化：</b>纠错记录写入 <code style="color:var(--ink-2)">data/user_corrections.json</code>，
+          调整后的输出投影权重存为 <code style="color:var(--ink-2)">adapted_out_W.npy</code>。
+          Render 免费实例默认是临时磁盘，重新部署会清空；挂载 Disk 后把 LSTM_DATA_DIR 指过去即可长期保存。
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<!-- ============================ INSPECTOR ============================ -->
+<aside id="inspector" aria-hidden="true">
+  <div class="insp-head">
+    <div class="t">RUN INSPECTOR <span>／ 单次前向</span></div>
+    <button class="insp-close" id="inspClose" aria-label="close">×</button>
+  </div>
+  <div class="insp-body" id="inspBody">
+    <div class="insp-sec">
+      <h4>INPUT <i>用户输入</i></h4>
+      <div class="io prompt" id="insPrompt">—</div>
+    </div>
+    <div class="insp-sec">
+      <h4>OUTPUT <i>网络输出</i></h4>
+      <div class="io out" id="insOutput">—</div>
+    </div>
+    <div class="nums" id="insNums"></div>
+    <div class="insp-sec">
+      <h4>GATES <i>顶层门控均值</i></h4>
+      <div class="gates" id="insGates"></div>
+    </div>
+    <div class="insp-sec">
+      <h4>TOKENS <i id="tokCount">0 steps</i></h4>
+      <div class="tokens" id="insTokens"></div>
+    </div>
+  </div>
+</aside>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

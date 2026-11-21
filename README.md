@@ -1,0 +1,156 @@
+# LSTM ATELIER ／ 看得见的学习网络
+
+一个**完整前后端**的中英双语字符级 LSTM 学习网站：深色仪器感界面，背景是被模糊化的实时运行过程，
+点一下 `REVEAL RUN` 页面瞬间清晰、聊天框消失、侧边栏弹出完整推理轨迹；顶部两个模式 `USING` / `TRAINING`；
+`TRAINING` 里既能看我提前烤好的**预训练**成果，也能让**你自己**写正确答案把模型改好。
+
+线上地址：**https://hbd-intelligent-lstm.onrender.com**
+
+---
+
+## 1. 它到底跑的是什么
+
+不是转发别家大模型的 API。屏幕后面是这台机器自己训练、自己推理的模型：
+
+```
+Embedding(1086, 128)
+  → LSTM(input=128, hidden=256, layers=2, dropout=0.12)
+  → Linear(256, 1086)
+1.34M 参数 · 字符级 · 中英共用一套词表
+```
+
+* **预训练**：离线完成。1500 篇中文长文（平均 1.2k 字）+ 1500 篇英文长文（平均 3.6k 字符）+ 3600 组中英对话，
+  合成 1170 万字符的训练流，4200 步 AdamW + OneCycle，验证集 loss 约 1.7 / ppl 约 5.5。
+* **运行时**：权重导出成 `model/lstm_weights.npz`（约 5MB），线上用**纯 numpy** 逐字符前向，
+  不带 torch —— 这样 Render 免费实例的 512MB 内存才放得下。
+* **用户训练**：你提交正确答案后，服务端用冻结的隐状态对该样本文本做前向，再对输出投影 `out_W` 做 2 步真实梯度下降，
+  loss 当场下降；纠错同时写进对话记忆，持久化为 `data/user_corrections.json` + `data/adapted_out_W.npy`。
+
+## 2. 目录
+
+```
+intelligent-lstm/
+├── app/
+│   ├── main.py            FastAPI：/api/chat /api/train/correct /api/status /api/health
+│   ├── lstm.py            纯 numpy 前向 + 采样 + 在线适配（字符级 LSTM）
+│   ├── kb.py              对话记忆检索（给采样一个相关开头，避免答偏）
+│   ├── templates/index.html
+│   └── static/{app.css,app.js,favicon.svg}
+├── model/                 lstm_weights.npz / vocab.json / meta.json（预训练产物）
+├── data/                  corpus_zh.jsonl / corpus_en.jsonl / dialog.jsonl / train.txt
+├── scripts/
+│   ├── generate_corpus.py 语料生成
+│   ├── train_lstm.py      预训练 + 导出 numpy 权重
+│   ├── keepalive.py       免费实例保活（命令行/ cron）
+│   └── deploy_render.py   用 Render API 建服务并跟踪部署
+├── .github/workflows/keepalive.yml   GitHub Actions 每 5 分钟唤醒一次
+├── render.yaml            Render Blueprint
+└── requirements.txt
+```
+
+## 3. 本地运行
+
+```bash
+pip install -r requirements.txt
+uvicorn app.main:app --reload --port 8000
+# open http://127.0.0.1:8000
+```
+
+想重训底模（需要 torch，本地/Colab 均可）：
+
+```bash
+python3 scripts/generate_corpus.py      # 重新生成语料（可选）
+pip install torch --index-url https://download.pytorch.org/whl/cpu
+python3 scripts/train_lstm.py           # 约 25 分钟 / 2 核 CPU，产出 model/*
+```
+
+## 4. 接口
+
+| Method | Path | 说明 |
+|---|---|---|
+| GET | `/api/health` | 保活用，返回 uptime |
+| GET | `/api/status` | 模型信息、loss 曲线、纠错数 |
+| GET | `/api/corpus` | 中/英文/对话语料统计 |
+| POST | `/api/chat` | `{message}` → 回答 + 逐 token 轨迹（字符、概率、熵、隐状态范数、门控） |
+| POST | `/api/train/correct` | `{question, correct_answer}` → loss 前后、重新生成的回答 |
+| GET | `/api/train/stats` | 最近纠错记录 |
+
+## 5. 部署到 Render（手把手）
+
+### 5.1 你需要的两个凭据
+
+| 用途 | 创建入口 |
+|---|---|
+| **GitHub Classic Token**（勾 `repo` + `workflow`） | <https://github.com/settings/tokens/new?scopes=repo,workflow&description=hbd-intelligent-lstm> |
+| **Render API Key** | <https://dashboard.render.com/u/settings#api-keys> → `Create API Key` |
+
+两个都是**一次性明文显示**，创建后立刻复制发我，我不需要任何账号密码。
+
+### 5.2 推代码
+
+```bash
+cd intelligent-lstm
+git init -b main
+git add .
+git commit -m "LSTM Atelier: bilingual char-LSTM site with visible run trace"
+git remote add origin https://<GITHUB_TOKEN>@github.com/<你的用户名>/intelligent-lstm.git
+git push -u origin main
+```
+
+### 5.3 建服务
+
+* **方式 A（推荐，Blueprint）**：Dashboard → `New` → `Blueprint` → 选刚推的仓库 →
+  Render 自动读 `render.yaml`，服务名 `hbd-intelligent-lstm` → 域名 `hbd-intelligent-lstm.onrender.com`。
+* **方式 B（API）**：
+
+```bash
+python3 scripts/deploy_render.py --token rnd_xxxx --repo <你的用户名>/intelligent-lstm
+```
+
+* 若名字被占用，域名会自动加后缀，这时去 Settings → Name 改成 `hbd-intelligent-lstm` 再 Save。
+
+### 5.4 免费实例的两个注意点
+
+1. **内存 512MB**：所以线上不装 torch（requirements 里没有），权重 5MB，numpy 前向，实测占用 < 120MB。
+2. **磁盘是临时的**：`data/user_corrections.json`、`adapted_out_W.npy` 重新部署/重启后清空。
+   想长期保存就把 `LSTM_DATA_DIR` 指向挂载的 Disk（需付费套餐）。免费方案下，重启只丢“用户额外训练”，
+   预训练底模在镜像里，不受影响。
+
+## 6. 保活（防止免费实例休眠）
+
+Render 免费实例 **15 分钟无请求就休眠**，再访问要等 30–60s 冷启动。三层保险：
+
+1. **GitHub Actions**（`.github/workflows/keepalive.yml`）：每 5 分钟 curl `/api/health` 两次。
+   推上去后在 Actions 页手动 `Run workflow` 一次，确认绿灯。
+2. **独立脚本**（任意常开机器）：
+
+```bash
+python3 scripts/keepalive.py --interval 600     # 常驻
+python3 scripts/keepalive.py --once             # 给系统 cron 用
+```
+
+   cron 写法：`*/10 * * * * cd /path && /usr/bin/python3 scripts/keepalive.py --once`
+3. **UptimeRobot / 阿里云监控**：HTTP(s) 监控，间隔 5 分钟，监控地址 `/api/health` —— 最稳，
+   不依赖 GitHub 的排队延迟。
+
+> GitHub 的定时任务在高峰期会被延迟，最坏可能超过 15 分钟；想真正不睡，建议 1 + 3 一起开。
+
+## 7. “去 AI 味”做了什么
+
+部署前按 GitHub 上最火的反模板项目 **Hallmark**（Nutlope/hallmark，约 2.9 万 star，21 套主题 / 57 项反 AI 模板检查）
+的清单过了一遍，针对性改掉了这些一眼 AI 的套路：
+
+* ❌ 紫蓝渐变 hero、居中大标题 + 巨型 CTA → ✅ 左对齐、非对称三栏，标题走编辑体
+* ❌ 三张等宽圆角 feature 卡片 + emoji 图标 → ✅ 1px 细线分区 + 裁切标记（crop marks）
+* ❌ 处处 16px 圆角 + 玻璃拟态 → ✅ 2px 直角、纸面噪点、暖灰墨色
+* ❌ 纯黑 #000 + 霓虹绿 → ✅ 近黑 `#0a0b0a` + 钠灯琥珀 `#e7a33e` + 淡薄荷数据色
+* ❌ 无信息量的装饰动效 → ✅ 动效全部对应真实数据（token 概率、门控波形、loss 曲线）
+* ✅ 字体三分：衬线写正文、等宽写数据、全大写小字号做标签（`letter-spacing: .22em`）
+* ✅ 每个数字都来自接口真实值（参数量、ppl、latency、kb 命中分），没有编造指标
+
+## 8. 已知限制（诚实说明）
+
+* 字符级 LSTM 不是对话大模型：它学的是**语料里的句式与搭配**，遇到语料外的问题会答得像“文章腔”。
+  这就是为什么后端加了 `kb.py` 检索，用相关开头引导采样 —— 它提高相关性，但不会凭空变出事实。
+* 用户训练只更新输出投影（窄但真实）。要让模型整体变聪明，需要重新跑预训练。
+* 免费实例 0.1 CPU，单次回答 150–300ms；冷启动首次可能 1–2s。

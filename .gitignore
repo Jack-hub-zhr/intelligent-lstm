@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+.venv/
+model/_torch_best.pt
+.env
+.DS_Store
