@@ -14,7 +14,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from .kb import DialogueMemory
+from .kb import DialogueMemory, _norm, _bigrams
 from .lstm import TinyLSTM, STOP_EN, STOP_ZH
 
 BASE = Path(__file__).resolve().parent.parent
@@ -34,6 +34,8 @@ LOCK = threading.RLock()
 BOOT = time.time()
 
 CJK = re.compile(r"[\u4e00-\u9fff]")
+WORD = re.compile(r"[a-zA-Z']{3,}")
+KNOWN_EN: set = set()
 
 
 def _load_weights():
@@ -59,6 +61,10 @@ def _load_state():
             _corr = []
     for c in _corr:
         memory.add(c["question"], c["correct"], c.get("lang", "zh"))
+    global KNOWN_EN
+    for r in memory.rows:
+        if r["lang"] == "en":
+            KNOWN_EN.update(w.lower() for w in WORD.findall(r["a"] + " " + r["q"]))
 
 
 _load_state()
@@ -91,10 +97,45 @@ def seed_prefix(answer: str, lang: str) -> str:
     return cut
 
 
+def _dice(a, b):
+    if not a or not b:
+        return 0.0
+    return 2 * len(a & b) / (len(a) + len(b))
+
+
+def score_candidate(text, question, hit, lang):
+    """Prefer answers that stay near the question's topic instead of drifting."""
+    if not text:
+        return -9
+    if lang == "en":
+        words = [w.lower() for w in WORD.findall(text)]
+        if not words:
+            return -9
+        ws = set(words)
+        known = sum(1 for w in words if w in KNOWN_EN) / len(words)
+        qs = set(w.lower() for w in WORD.findall(question))
+        s = 3.2 * known + 0.9 * (len(ws & qs) / max(1, len(ws)))
+        if hit:
+            hs = set(w.lower() for w in WORD.findall(hit["a"]))
+            s += 1.4 * (len(ws & hs) / max(1, len(ws)))
+        return round(s - 0.5 * sum(1 for i in range(2, len(text)) if text[i] == text[i - 1] == text[i - 2]), 4)
+    bg = _bigrams(_norm(text))
+    qbg = _bigrams(_norm(question))
+    s = 1.6 * _dice(bg, qbg)
+    if hit:
+        s += 1.8 * _dice(bg, _bigrams(_norm(hit["a"])))
+    s += 0.25 * min(len(text), 120) / 120
+    repeat = sum(1 for i in range(2, len(text)) if text[i] == text[i - 1] == text[i - 2])
+    s -= 0.6 * repeat
+    junk = sum(1 for c in text if c in "\ufffd")
+    s -= junk
+    return round(s, 4)
+
+
 class ChatIn(BaseModel):
     message: str
-    max_new: int | None = 190
-    temperature: float | None = 0.78
+    max_new: int | None = None
+    temperature: float | None = None
 
 
 class CorrectIn(BaseModel):
@@ -170,22 +211,34 @@ def chat(inp: ChatIn):
             prompt = f"用户：{q}\n助手：{seed}"
         else:
             prompt = f"User: {q}\nAssistant: {seed}"
-        text, trace, ms = model.generate(
-            prompt, max_new=int(inp.max_new or 190),
-            temp=float(inp.temperature or 0.78), lang=lang)
-        text = clean(text)
-        if hit and (len(text) < 12):
-            text = hit["a"]
-        if not text:
-            text = "……" if lang == "zh" else "..."
-        ppl = math.exp(model.meta.get("best_val_loss") or 3.0)
+        cands = []
+        for _ in range(3):                      # cheap best-of-3: this model is small
+            t_, tr_, ms_ = model.generate(
+                prompt, max_new=int(inp.max_new or (96 if lang == "zh" else 118)),
+                temp=float(inp.temperature or (0.55 if lang == 'zh' else 0.42)), lang=lang)
+            tail_ = clean(t_)
+            # score the *continuation* on its own: the seed always looks good, so
+            # scoring the joined string would hide a drifting continuation.
+            cands.append((score_candidate(tail_, q, hit, lang), tail_, tr_, ms_))
+        best_score, tail, trace, ms = max(cands, key=lambda c: c[0])
+        mode = "lstm"
+        if hit and best_score < (1.05 if lang == 'zh' else 3.10):
+            answer, mode = hit["a"][:240], "memory"
+        else:
+            answer = clean(seed + tail) if seed else tail
+        if len(answer) < 10 and hit:
+            answer, mode = hit["a"][:240], "memory"
+        if not answer:
+            answer = "……" if lang == "zh" else "..."
     return {
-        "answer": text,
+        "answer": answer,
         "lang": lang,
         "seed": seed,
         "kb_score": score,
+        "mode": mode,
+        "quality": best_score,
         "latency_ms": ms,
-        "tokens": len(text),
+        "tokens": len(answer),
         "trace": trace,
         "prompt": prompt,
         "model": {
@@ -210,7 +263,7 @@ def train_correct(inp: CorrectIn):
             ctx, tgt = f"用户：{q}\n助手：", a + STOP_ZH
         else:
             ctx, tgt = f"User: {q}\nAssistant: ", a + STOP_EN
-        res = model.adapt(ctx, tgt, lr=0.05, epochs=2)
+        res = model.adapt(ctx, tgt, lr=0.12, epochs=3)
         record = {
             "question": q, "correct": a, "model_answer": (inp.model_answer or "")[:600],
             "lang": lang, "loss_before": res["before"], "loss_after": res["after"],
@@ -226,10 +279,18 @@ def train_correct(inp: CorrectIn):
         # regenerate to show what changed
         seed = seed_prefix(a, lang)
         prompt = (f"用户：{q}\n助手：{seed}" if lang == "zh" else f"User: {q}\nAssistant: {seed}")
-        new_text, _, ms = model.generate(prompt, max_new=120, temp=0.72, lang=lang)
+        new_text, _, ms = model.generate(prompt, max_new=90, temp=0.55, lang=lang)
         new_text = clean(new_text)
+    # gate the regenerated reply exactly like /api/chat does
+    hit_now, _ = memory.best(q, lang)
+    sc = score_candidate(new_text, q, hit_now, lang)
+    limit = 1.05 if lang == "zh" else 3.10
+    if sc >= limit:
+        sample, mode = (clean(seed + new_text) if seed else new_text), "lstm"
+    else:
+        sample, mode = a, "memory"
     return {"ok": True, "lang": lang, "loss": res, "total_corrections": len(_corr),
-            "sample_answer": new_text or seed, "latency_ms": ms}
+            "sample_answer": sample, "mode": mode, "latency_ms": ms}
 
 
 @app.get("/api/train/stats")

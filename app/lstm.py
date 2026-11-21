@@ -89,11 +89,15 @@ class TinyLSTM:
         return self.out_W @ h
 
     # --------------------------------------------------------------- sampling
-    def _sample(self, logits, temp, top_k, recent):
+    def _sample(self, logits, temp, top_k, recent, blocked=None):
         z = logits.astype(np.float64) / max(temp, 0.05)
-        for ch in set(recent[-24:]):
+        if blocked is not None and len(blocked):
+            z[blocked] = -1e9
+        # only the last few generated chars get a light penalty — penalising the
+        # whole prompt poisons common characters and produces gibberish.
+        for ch in set(recent[-3:]):
             if 0 <= ch < self.V:
-                z[ch] -= 2.2
+                z[ch] -= 0.65
         if top_k:
             keep = np.argpartition(-z, min(top_k, self.V - 1))[:top_k]
             mask = np.full_like(z, -1e9)
@@ -102,19 +106,21 @@ class TinyLSTM:
         probs = _softmax(z)
         return int(np.random.choice(self.V, p=probs)), probs
 
-    def generate(self, prompt, max_new=180, temp=0.78, top_k=42,
+    def generate(self, prompt, max_new=180, temp=0.78, top_k=42, blocked=None,
                  repeat_penalty=True, trace=True, lang="zh"):
         ids = [self.stoi.get(c, self.unk) for c in prompt]
         st = self.encode(ids)
         produced = []
         trace_rows = []
         stops = STOP_ZH if lang == "zh" else STOP_EN
+        if blocked is None and lang == "en":
+            blocked = [i for i, c in enumerate(self.itos) if ord(c[0]) > 127]
         t0 = time.time()
         stop_chars = set(stops)
         for step in range(max_new):
             h = st[-1][0]
             lg = self.logits(h)
-            idx, probs = self._sample(lg, temp, top_k, ids)
+            idx, probs = self._sample(lg, temp, top_k, ids, blocked)
             ch = self.itos[idx]
             if trace:
                 topn = np.argsort(-probs)[:5]
@@ -136,6 +142,24 @@ class TinyLSTM:
             tail = "".join(produced[-(len(stops)):])
             if tail == stops:
                 produced = produced[:-len(stops)]
+                break
+            joined = "".join(produced)
+            ends = sum(1 for c in joined if c in ("。", "！", "？"))
+            if len(joined) >= 26 and ends >= 2:
+                break
+            if lang == "en":
+                ends = joined.count(".") + joined.count("!") + joined.count("?")
+                if len(joined) >= 60 and ends >= 2:
+                    break
+            joined_tail = "".join(produced[-8:])
+            if any(k in joined_tail for k in ("\n用户", "\nUser", "【中文】", "【English】")):
+                lead = ""
+                for ch in ("\n", "【"):
+                    p = "".join(produced).rfind(ch)
+                    if p > 0:
+                        lead = "".join(produced)[p:]
+                if lead:
+                    produced = produced[: len(produced) - len(lead)]
                 break
             if len(produced) > 60 and "\n" in "".join(produced[-12:]) and len(set(produced[-40:])) < 8:
                 break

@@ -91,7 +91,7 @@
   const idle = [];
   for (let i = 0; i < 26; i++) {
     idle.push({ x: Math.random(), y: Math.random(), ch: IDLE_GLYPHS[Math.floor(Math.random() * IDLE_GLYPHS.length)],
-      v: 0.004 + Math.random() * 0.012, a: 0.05 + Math.random() * 0.16, s: 12 + Math.random() * 26 });
+      v: 0.004 + Math.random() * 0.012, a: 0.12 + Math.random() * 0.26, s: 16 + Math.random() * 34 });
   }
 
   function wrap(text, font, maxW) {
@@ -112,11 +112,22 @@
     const t = (now - t0) / 1000;
     ctx.clearRect(0, 0, W, H);
 
+    /* faint measurement grid + slow scan line: gives the blur something to read */
+    ctx.globalAlpha = S.revealed ? 0.16 : 0.07;
+    ctx.strokeStyle = '#8fe3c2'; ctx.lineWidth = 1;
+    for (let gx = 36; gx < W; gx += 72) {
+      ctx.beginPath(); ctx.moveTo(gx, H * 0.06); ctx.lineTo(gx, H * 0.94); ctx.stroke();
+    }
+    ctx.globalAlpha = S.revealed ? 0.30 : 0.14;
+    ctx.strokeStyle = '#e7a33e';
+    const scan = ((t * 0.05) % 1) * H;
+    ctx.beginPath(); ctx.moveTo(0, scan); ctx.lineTo(W, scan); ctx.stroke();
+
     /* idle drifting glyph field (always present, faint) */
     ctx.textAlign = 'left'; ctx.textBaseline = 'top';
     for (const g of idle) {
       g.y -= g.v; if (g.y < -0.06) { g.y = 1.06; g.x = Math.random(); g.ch = IDLE_GLYPHS[Math.floor(Math.random() * IDLE_GLYPHS.length)]; }
-      ctx.globalAlpha = g.a * (S.revealed ? 0.55 : 1);
+      ctx.globalAlpha = g.a * (S.revealed ? 0.85 : 1.25);
       ctx.fillStyle = '#8fe3c2';
       ctx.font = `${g.s}px ui-serif, Georgia, serif`;
       ctx.fillText(g.ch, g.x * W, g.y * H);
@@ -130,12 +141,12 @@
     const colW = Math.min(W * 0.52, 780);
     const x = W * 0.07, y = H * 0.14;
     ctx.fillStyle = '#ece8de';
-    ctx.globalAlpha = S.revealed ? 0.30 : 0.22;
+    ctx.globalAlpha = S.revealed ? 0.42 : 0.30;
     ctx.font = `500 ${Math.min(30, Math.max(18, W * 0.026))}px ui-serif, Georgia, "Songti SC", serif`;
     let yy = y;
     for (const line of wrap(S.prompt.replace(/\n/g, ' ⏎ '), ctx.font, colW)) { ctx.fillText(line, x, yy); yy += 38; }
     yy += 18;
-    ctx.globalAlpha = S.revealed ? 0.55 : 0.34;
+    ctx.globalAlpha = S.revealed ? 0.72 : 0.46;
     ctx.fillStyle = '#f4f0e6';
     for (const line of wrap(S.output, ctx.font, colW)) { ctx.fillText(line, x, yy); yy += 40; }
 
@@ -226,7 +237,7 @@
       pending.classList.remove('thinking');
       pending.querySelector('.body').textContent = d.answer;
       S.lastA = d.answer;
-      const chips = `<span>${d.lang.toUpperCase()}</span><span><b>${d.tokens}</b> tokens</span><span><b>${d.latency_ms}</b> ms</span><span>match <b>${d.kb_score}</b></span><span>${d.trace.length} steps</span>`;
+      const chips = `<span>${d.lang.toUpperCase()}</span><span><b>${d.tokens}</b> chars</span><span><b>${d.latency_ms}</b> ms</span><span>match <b>${d.kb_score}</b></span><span>source <b>${(d.mode||'lstm').toUpperCase()}</b></span><span>${d.trace.length} steps</span>`;
       const m = document.createElement('div');
       m.className = 'meta'; m.innerHTML = chips;
       pending.appendChild(m);
@@ -368,7 +379,7 @@
       const del = $('#delta'); del.classList.add('on');
       $('#dBefore').textContent = d.loss.before;
       $('#dAfter').textContent = d.loss.after;
-      $('#dPpl').textContent = d.loss.ppl_after;
+      $('#dPpl').textContent = d.loss.chars;
       $('#afterAnswer').innerHTML = `<span class="tag">AFTER TRAINING · ${d.latency_ms}ms</span>${esc(d.sample_answer)}`;
       $('#correctA').value = ''; $('#corrLen').textContent = '0 字';
       if (S.stats) S.stats.corrections = d.total_corrections;

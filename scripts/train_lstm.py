@@ -122,7 +122,7 @@ meta = {
     "corpus_chars": len(text), "train_steps": STEPS, "best_val_loss": round(best, 4),
     "best_val_ppl": round(math.exp(best), 2), "curve": curve,
     "trained_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-    "arch": f"Embedding({V},{EMB}) -> LSTM({EMB},{HID},layers={LAYERS}) -> tied Linear({HID},{V})",
+    "arch": f"Embedding({V},{EMB}) -> LSTM({EMB},{HID},layers={LAYERS}) -> Linear({HID},{V})",
 }
 json.dump(meta, open(os.path.join(MODEL, "meta.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=1)
 print("exported:", os.path.getsize(os.path.join(MODEL, "lstm_weights.npz")) / 1e6, "MB")
