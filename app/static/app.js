@@ -137,18 +137,22 @@
     ctx.globalAlpha = 1;
     if (!has) { requestAnimationFrame(frame); return; }
 
-    /* ---- input / output ghost text (the run itself, blurred by CSS) ---- */
-    const colW = Math.min(W * 0.52, 780);
+    /* ---- input / output ghost text (the run itself, blurred by CSS) ----
+       sizes are deliberately large: the field is blurred hard, so the text has
+       to survive the blur as soft glowing blocks instead of vanishing */
+    const colW = Math.min(W * 0.52, 900);
     const x = W * 0.07, y = H * 0.14;
+    const fSize = Math.min(46, Math.max(26, W * 0.032));
+    const fLine = Math.round(fSize * 1.5);
     ctx.fillStyle = '#ece8de';
-    ctx.globalAlpha = S.revealed ? 0.42 : 0.30;
-    ctx.font = `500 ${Math.min(30, Math.max(18, W * 0.026))}px ui-serif, Georgia, "Songti SC", serif`;
+    ctx.globalAlpha = S.revealed ? 0.42 : 0.44;
+    ctx.font = `500 ${fSize}px ui-serif, Georgia, "Songti SC", serif`;
     let yy = y;
-    for (const line of wrap(S.prompt.replace(/\n/g, ' ⏎ '), ctx.font, colW)) { ctx.fillText(line, x, yy); yy += 38; }
-    yy += 18;
-    ctx.globalAlpha = S.revealed ? 0.72 : 0.46;
+    for (const line of wrap(S.prompt.replace(/\n/g, ' ⏎ '), ctx.font, colW)) { ctx.fillText(line, x, yy); yy += fLine; }
+    yy += fLine * 0.5;
+    ctx.globalAlpha = S.revealed ? 0.72 : 0.62;
     ctx.fillStyle = '#f4f0e6';
-    for (const line of wrap(S.output, ctx.font, colW)) { ctx.fillText(line, x, yy); yy += 40; }
+    for (const line of wrap(S.output, ctx.font, colW)) { ctx.fillText(line, x, yy); yy += fLine + 4; }
 
     /* ---- token spine on the right: char + probability bar ---- */
     const spineX = Math.max(W * 0.62, W - 380);
