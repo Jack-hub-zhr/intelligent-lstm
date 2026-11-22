@@ -30,13 +30,11 @@
       $('#pVocab').innerHTML = `${d.vocab_size}<small>chars</small>`;
       $('#pVal').textContent = d.best_val_loss ?? '—';
       $('#pPpl').textContent = d.best_val_ppl ?? '—';
-      $('#archText').textContent = d.arch || '';
       drawCurve(d.curve || []);
+      $('#pCkpt').textContent = `${(d.curve || []).length}`;
       fetch('/api/corpus').then(r => r.json()).then(c => {
-        $('#cz').textContent = `${c.zh?.count ?? 0} 篇 · ${fmt(c.zh?.chars)}字`;
-        $('#ce').textContent = `${c.en?.count ?? 0} 篇 · ${fmt(c.en?.chars)}ch`;
-        $('#cd').textContent = `${c.dialog?.count ?? 0} 组`;
-        $('#cs').textContent = fmt((c.zh?.chars || 0) + (c.en?.chars || 0) + (c.dialog?.chars || 0));
+        $('#pCorpus').innerHTML = `${c.zh?.count ?? 0}<small>中 · ${c.en?.count ?? 0} 英</small>`;
+        $('#pCkpt').textContent = `${(d.curve || []).length} ckpt`;
       }).catch(() => {});
       fetchHist();
     } catch (e) {
@@ -326,7 +324,7 @@
   function drawCurve(curve) {
     const svg = $('#lossCurve');
     if (!curve.length) { svg.innerHTML = ''; return; }
-    const Wc = 600, Hc = 120, pad = 14;
+    const Wc = 600, Hc = 60, pad = 8;
     const vals = curve.flatMap(c => [c.train_loss, c.val_loss]);
     const hi = Math.max(...vals) * 1.05, lo = Math.min(...vals) * 0.95;
     const x = i => pad + (Wc - 2 * pad) * (i / (curve.length - 1 || 1));
@@ -338,45 +336,251 @@
     $('#curveNote').textContent = `${curve.length} checkpoints · best ${Math.min(...curve.map(c => c.val_loss))}`;
   }
 
-  /* ------------------------------------------------------------- training */
-  $('#trainQ').addEventListener('keydown', e => { if (e.key === 'Enter') askModel(); });
-  $('#askBtn').addEventListener('click', askModel);
+  /* ---------------------------------------------------- training console */
+  const TR = {queue: [], playing: false, pace: 1, steps: 0, hn: [], cn: [],
+              done: null, answer: '', q: '', ac: null, ended: false, cells: null};
 
-  async function askModel() {
-    const q = $('#trainQ').value.trim();
-    if (!q) { $('#trainQ').focus(); return; }
-    $('#askBtn').disabled = true;
-    $('#modelAnswer').innerHTML = '<span class="tag">MODEL OUTPUT</span><i style="color:var(--faint)">reading your sequence…</i>';
-    try {
-      const r = await fetch('/api/chat', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ message: q, max_new: 150 }),
-      });
-      if (!r.ok) throw 0;
-      const d = await r.json();
-      S.lastQ = q; S.lastA = d.answer;
-      $('#modelAnswer').innerHTML = `<span class="tag">MODEL OUTPUT · ${d.latency_ms}ms · ${d.tokens} tok</span>${esc(d.answer)}`;
-      S.trace = d.trace; S.prompt = d.prompt; S.output = d.answer; S.gateAvg = avgGates(d.trace);
-      updateTelemetry(d);
-    } catch (e) {
-      $('#modelAnswer').innerHTML = '<span class="tag">MODEL OUTPUT</span>引擎没有响应，请稍后重试';
-    } finally { $('#askBtn').disabled = false; }
+  const SEL = {
+    tape: $('#tape'), map: $('#gateMap'), topk: $('#topk'), spark: $('#spark'),
+    status: $('#liveStatus'), dot: $('#liveDot'), run: $('#runBtn'),
+  };
+
+  function setStatus(txt, live) {
+    SEL.status.textContent = txt;
+    SEL.dot.className = 'dot' + (live ? ' live' : '');
   }
 
+  function resetTape() {
+    SEL.tape.innerHTML = '';
+    SEL.tape.scrollTop = 0;
+    TR.steps = 0; TR.hn = []; TR.cn = []; TR.answer = ''; TR.done = null;
+    $('#lbSteps').textContent = '0';
+    $('#lbP').textContent = '—';
+    $('#lbEnt').textContent = '—';
+    $('#lbMs').textContent = '—';
+    $('#tapeCount').textContent = '0 steps';
+    $('#gateStep').textContent = 'step —';
+    buildGateMap();
+    SEL.topk.innerHTML = '<div class="tk"><b>—</b><span class="bar"></span><span class="p">—</span></div>';
+    SEL.spark.innerHTML = '';
+  }
+
+  function buildGateMap() {
+    const rows = [['1i', 'i'], ['1f', 'f'], ['1g', 'g'], ['1o', 'o'],
+                  ['2i', 'i'], ['2f', 'f'], ['2g', 'g'], ['2o', 'o']];
+    SEL.map.innerHTML = rows.map(([label, key]) => `
+      <span class="gl">${label}</span>
+      <span class="grow">${Array.from({ length: 16 }, () => `<i class="gc"></i>`).join('')}</span>`).join('');
+    TR.cells = [...SEL.map.querySelectorAll('.gc')];
+  }
+
+  function paintGates(layers) {
+    if (!TR.cells) buildGateMap();
+    layers.forEach((L, li) => {
+      ['i', 'f', 'g', 'o'].forEach((k, ki) => {
+        const arr = L.u[ki];
+        const base = (li * 4 + ki) * 16;
+        arr.forEach((v, j) => {
+          const a = Math.min(1, Math.abs(v));
+          const c = k === 'g'
+            ? (v >= 0 ? `rgba(233,166,63,${.05 + .85 * a})` : `rgba(143,227,194,${.05 + .85 * a})`)
+            : `rgba(233,166,63,${.05 + .85 * a})`;
+          TR.cells[base + j].style.background = c;
+        });
+      });
+    });
+  }
+
+  // the net is extremely confident: runner-up probs are often 1e-6, so plain
+  // one-decimal percentages would all read 0.0
+  const fmtP = (p) => p >= 0.01 ? (p * 100).toFixed(1)
+    : p >= 1e-4 ? (p * 100).toFixed(2) : p.toExponential(1);
+
+  function paintTopK(top) {
+    if (!top || !top.length) {
+      SEL.topk.innerHTML = Array.from({ length: 6 }, () =>
+        '<div class="tk"><b>·</b><span class="bar"></span><span class="p">—</span></div>').join('');
+      return;
+    }
+    // runner-ups are often 1e-6, so the bar tracks the *logit gap* against the
+    // winner, which is what actually decides the next character.
+    const zt = top[0]?.[2] ?? 0;
+    const lo = top[top.length - 1]?.[2] ?? zt - 1;
+    const span = Math.max(zt - lo, 1e-3);
+    SEL.topk.innerHTML = top.map(([ch, p, z]) => {
+      const w = Math.max(2, 100 * (1 - (zt - z) / span));
+      const gap = zt - z;
+      return `<div class="tk"><b>${esc(ch === ' ' ? '␣' : ch)}</b>
+        <span class="bar"><i style="width:${w}%"></i></span>
+        <span class="p">${gap < 0.005 ? 'top' : '-' + gap.toFixed(2)}</span></div>`;
+    }).join('');
+  }
+
+  function paintSpark() {
+    const N = 140, h = 62;
+    const xs = i => (i / Math.max(1, N - 1)) * 220;
+    const line = (arr, color) => {
+      if (arr.length < 2) return '';
+      const hi = Math.max(...arr, 1e-3);
+      return `<polyline fill="none" stroke="${color}" stroke-width="1.2" points="${arr.map((v, i) => `${xs(i).toFixed(1)},${(h - 4 - (v / hi) * (h - 8)).toFixed(1)}`).join(' ')}"/>`;
+    };
+    SEL.spark.innerHTML = line(TR.cn, 'rgba(143,227,194,.55)') + line(TR.hn, 'rgba(233,166,63,.9)');
+  }
+
+  function atBottom(el) { return el.scrollHeight - el.scrollTop - el.clientHeight < 60; }
+
+  function addRow(ev) {
+    const stick = atBottom(SEL.tape);
+    const row = document.createElement('div');
+    if (ev.t === 'enc') {
+      row.className = 'srow enc';
+      row.innerHTML = `<span class="n">${String(ev.i).padStart(3, '0')}</span>
+        <span class="io"><i>in</i><b>${esc(ev.ch)}</b></span>
+        <span class="bar"><i style="width:${Math.min(100, ((ev.layers[1]?.h ?? 0) / 12) * 100)}%;background:linear-gradient(90deg,rgba(233,166,63,.55),rgba(233,166,63,.3))"></i></span>
+        <span class="p" style="color:var(--faint)">h ${(ev.layers[1]?.h ?? 0).toFixed(1)}</span>
+        <span class="g">${['i', 'f', 'o'].map((k, j) => {
+          const m = (ev.layers[1]?.mean || [0, 0, 0, 0])[j];
+          return `<s style="height:${4 + m * 9}px;opacity:${.3 + m * .6}"></s>`;
+        }).join('')}</span>`;
+    } else {
+      row.className = 'srow';
+      const m = ev.layers[1]?.mean || [0, 0, 0, 0];
+      row.innerHTML = `<span class="n">${String(ev.i).padStart(3, '0')}</span>
+        <span class="io"><i>${esc(ev.pin)}</i><span style="color:var(--faint)">→</span><b>${esc(ev.ch === ' ' ? '␣' : ev.ch)}</b></span>
+        <span class="bar"><i style="width:${Math.max(2, (ev.p / (ev.top?.[0]?.[1] || 1)) * 100)}%"></i></span>
+        <span class="p">${(ev.p * 100).toFixed(1)}</span>
+        <span class="g">${['i', 'f', 'o'].map((k, j) => `<s style="height:${4 + m[j] * 9}px;opacity:${.28 + m[j] * .7}"></s>`).join('')}</span>`;
+    }
+    SEL.tape.appendChild(row);
+    if (SEL.tape.children.length > 240) SEL.tape.removeChild(SEL.tape.firstElementChild);
+    if (stick) SEL.tape.scrollTop = SEL.tape.scrollHeight;
+    return row;
+  }
+
+  function render(ev) {
+    if (ev.t === 'meta') {
+      setStatus(`RUNNING · ${ev.prompt.length} chars in prompt`, true);
+      $('#tapeCount').textContent = `0 / ${ev.max_new} steps`;
+      return;
+    }
+    if (ev.t === 'enc') { addRow(ev); return; }
+    if (ev.t === 'gen') {
+      TR.steps++;
+      const row = addRow(ev);
+      [...SEL.tape.querySelectorAll('.srow.hot')].forEach(r => r.classList.remove('hot'));
+      row.classList.add('hot');
+      paintGates(ev.layers);
+      paintTopK(ev.top);
+      TR.hn.push(ev.hn);
+      TR.cn.push(ev.layers?.[1]?.c ?? 0);
+      if (TR.hn.length > 160) { TR.hn.shift(); TR.cn.shift(); }
+      paintSpark();
+      $('#gateStep').textContent = `step ${String(ev.i).padStart(3, '0')}`;
+      $('#lbSteps').textContent = TR.steps;
+      $('#lbP').textContent = fmtP(ev.p);
+      $('#lbEnt').textContent = ev.ent.toFixed(2);
+      $('#tapeCount').textContent = `${TR.steps} steps`;
+      return;
+    }
+    if (ev.t === 'done') {
+      TR.done = ev;
+      TR.answer = ev.text;
+      setStatus(`DONE · ${ev.steps} steps · ${ev.ms ?? '—'} ms`, false);
+      $('#lbMs').textContent = ev.ms ?? '—';
+      $('#modelAnswer').innerHTML = `<span class="tag">MODEL OUTPUT · ${ev.steps} tok · ${ev.ms ?? '—'}ms</span>${esc(ev.text || '（空）')}`;
+    }
+  }
+
+  /* stream from the server, play it back at the chosen pace */
+  async function runStream(q) {
+    if (!q) return;
+    if (TR.ac) TR.ac.abort();
+    TR.ac = new AbortController();
+    resetTape();
+    TR.queue = []; TR.playing = true; TR.ended = false;
+    TR.q = q;
+    SEL.run.disabled = true;
+    $('#modelAnswer').innerHTML = '<span class="tag">MODEL OUTPUT</span><i style="color:var(--faint)">reading…</i>';
+    setStatus('CONNECTING…', true);
+    pump();
+    try {
+      const r = await fetch('/api/infer/stream', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ message: q }), signal: TR.ac.signal,
+      });
+      if (!r.ok || !r.body) throw new Error('http ' + r.status);
+      const reader = r.body.getReader();
+      const dec = new TextDecoder();
+      let buf = '';
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        const parts = buf.split('\n');
+        buf = parts.pop();
+        for (const line of parts) {
+          if (!line.trim()) continue;
+          try { TR.queue.push(JSON.parse(line)); } catch (e) {}
+        }
+      }
+      TR.ended = true;
+    } catch (e) {
+      if (e.name !== 'AbortError') {
+        TR.ended = true;
+        setStatus('ENGINE DID NOT ANSWER · 稍后重试', false);
+        $('#modelAnswer').innerHTML = '<span class="tag">MODEL OUTPUT</span>引擎没有响应，免费实例唤醒需要几十秒';
+      }
+    } finally {
+      SEL.run.disabled = false;
+    }
+  }
+
+  function pump() {
+    if (!TR.playing) return;
+    const batch = TR.pace === 0 ? 8 : 1;
+    for (let i = 0; i < batch; i++) {
+      if (!TR.queue.length) break;
+      render(TR.queue.shift());
+    }
+    if (!TR.queue.length && TR.ended) { TR.playing = false; return; }
+    const gap = TR.pace === 0 ? 18 : Math.max(4, Math.round(20 / TR.pace));
+    setTimeout(pump, gap);
+  }
+
+  buildGateMap();
+  paintTopK([]);
+  $('#tapeCount').textContent = '0 steps';
+
+  $$('.lh-pace button').forEach(b => b.addEventListener('click', () => {
+    $$('.lh-pace button').forEach(x => x.classList.remove('on'));
+    b.classList.add('on');
+    TR.pace = parseFloat(b.dataset.pace);
+  }));
+
+  SEL.run.addEventListener('click', () => runStream($('#liveQ').value.trim()));
+  $('#liveQ').addEventListener('keydown', e => {
+    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); runStream($('#liveQ').value.trim()); }
+  });
+  $$('.seed-row button').forEach(b => b.addEventListener('click', () => {
+    $('#liveQ').value = b.dataset.seed;
+    runStream(b.dataset.seed);
+  }));
+
+  /* --------------------------------------------------------- user training */
   $('#correctA').addEventListener('input', e => {
     $('#corrLen').textContent = `${e.target.value.length} 字`;
   });
 
   $('#trainBtn').addEventListener('click', async () => {
-    const q = $('#trainQ').value.trim();
+    const q = ($('#liveQ').value || TR.q).trim();
     const a = $('#correctA').value.trim();
-    if (!q) { $('#trainQ').focus(); return; }
+    if (!q) { $('#liveQ').focus(); return; }
     if (a.length < 6) { $('#correctA').focus(); return; }
     const btn = $('#trainBtn'); btn.disabled = true; btn.textContent = 'TRAINING…';
     try {
       const r = await fetch('/api/train/correct', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ question: q, correct_answer: a, model_answer: S.lastA }),
+        body: JSON.stringify({ question: q, correct_answer: a, model_answer: TR.answer }),
       });
       if (!r.ok) throw 0;
       const d = await r.json();
@@ -384,12 +588,14 @@
       $('#dBefore').textContent = d.loss.before;
       $('#dAfter').textContent = d.loss.after;
       $('#dPpl').textContent = d.loss.chars;
-      $('#afterAnswer').innerHTML = `<span class="tag">AFTER TRAINING · ${d.latency_ms}ms</span>${esc(d.sample_answer)}`;
-      $('#correctA').value = ''; $('#corrLen').textContent = '0 字';
-      if (S.stats) S.stats.corrections = d.total_corrections;
       $('#updCount').textContent = `${d.total_corrections} updates`;
       $('#tUpd').textContent = d.total_corrections;
+      if (S.stats) S.stats.corrections = d.total_corrections;
+      $('#afterAnswer').innerHTML = `<span class="tag">AFTER TRAINING · ${d.latency_ms}ms</span>${esc(d.sample_answer)}`;
+      $('#correctA').value = ''; $('#corrLen').textContent = '0 字';
       fetchHist();
+      /* replay the same question so the change is visible, not asserted */
+      runStream(q);
     } catch (e) {
       $('#afterAnswer').innerHTML = '<span class="tag">AFTER TRAINING</span>提交失败，请重试';
     } finally { btn.disabled = false; btn.textContent = '提交纠正 / TRAIN'; }
@@ -410,4 +616,4 @@
         + `<div class="item" style="border:0;color:var(--faint)"><span>共 ${d.total} 条 · 权重更新 ${d.updates} 次</span><span></span></div>`;
     } catch (e) {}
   }
-})();
+  })();

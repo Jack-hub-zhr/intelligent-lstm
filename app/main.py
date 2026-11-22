@@ -17,7 +17,7 @@ for _k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
 
 import numpy as np
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -201,6 +201,40 @@ def corpus_stats():
                 chars += len(r.get("text") or (r.get("q", "") + r.get("a", "")))
         out[k] = {"count": count, "chars": chars}
     return out
+
+
+@app.post("/api/infer/stream")
+def infer_stream(inp: ChatIn):
+    """NDJSON stream of every single LSTM step, for the live-training view.
+
+    One line per character: prompt encoding first (no sampling), then each
+    generated token with its top-k distribution, entropy and both layers'
+    gate activations. The client plays it back at a readable speed.
+    """
+    if model is None:
+        raise HTTPException(503, "model not loaded")
+    q = inp.message.strip()[:200]
+    if not q:
+        raise HTTPException(400, "empty message")
+    lang = detect_lang(q)
+    prompt = f"用户：{q}\n助手：" if lang == "zh" else f"User: {q}\nAssistant: "
+    max_new = int(inp.max_new or (110 if lang == "zh" else 120))
+    temp = float(inp.temperature or (0.55 if lang == "zh" else 0.42))
+
+    def gen():
+        t0 = time.time()
+        with LOCK:
+            head = {"t": "meta", "prompt": prompt, "lang": lang, "max_new": max_new,
+                    "temp": temp, "vocab": model.V, "params": model.meta.get("params"),
+                    "units": len(model.units)}
+            yield json.dumps(head, ensure_ascii=False) + "\n"
+            for ev in model.stream(prompt, max_new=max_new, temp=temp, lang=lang):
+                if ev["t"] == "done":
+                    ev["ms"] = round((time.time() - t0) * 1000, 1)
+                yield json.dumps(ev, ensure_ascii=False) + "\n"
+        print(f"[infer] lang={lang} steps={max_new} done", flush=True)
+
+    return StreamingResponse(gen(), media_type="application/x-ndjson")
 
 
 @app.post("/api/chat")

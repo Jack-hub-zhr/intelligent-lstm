@@ -6,7 +6,7 @@
 <title>LSTM Atelier — 看得见的学习网络</title>
 <meta name="description" content="A bilingual character-level LSTM you can watch, and correct."/>
 <link rel="icon" href="/favicon.svg" type="image/svg+xml"/>
-<link rel="stylesheet" href="/static/app.css?v=20261122a"/>
+<link rel="stylesheet" href="/static/app.css?v=20261122o"/>
 </head>
 <body class="view-using">
 
@@ -101,90 +101,134 @@
   </section>
 
   <!-- =========================== TRAINING =========================== -->
+  <!-- =========================== TRAINING =========================== -->
   <section id="view-training" class="view">
     <div class="tr-head">
-      <div class="kicker"><span>TRAINING · 两种训练</span></div>
-      <h1>一边是<i>我提前烤好的</i>底子，<br/>一边是你现在写下的答案。</h1>
+      <div class="kicker"><span>TRAINING · 实时推理</span></div>
+      <h1>每一个字，都被<i>摊开</i>在台面上。</h1>
       <p>
-        预训练权重来自 1500 篇中文长文 + 1500 篇英文长文 + 3600 组对话，全部在离线机器上训练完成后导出为 npz。
-        右侧是用户训练：模型先回答，你再写出正确答案，服务端用冻结的隐状态对输出投影做一次真实的梯度更新，
-        并把这条纠错写进持久化记忆。它真的会因此改变下一次回答。
+        中间的 STEP TAPE 不是回放动画，而是一次真实前向的逐步输出：每进入一个字，两层 LSTM 的
+        i/f/g/o 四扇门、cell 的累积、1086 维 logits、下一个字的概率分布，全部逐帧送出来。
+        下面的 USER TRAINING 会让它真的改口 —— 你写下正确答案后，它下一次就会不同。
       </p>
     </div>
 
-    <div class="tr-grid">
-      <div class="panel">
-        <h3>PRE-TRAIN <span>已完成的预训练</span></h3>
+    <div class="model-strip">
+      <div class="ms-cell"><dt>PARAMETERS</dt><dd id="pParams">—</dd></div>
+      <div class="ms-cell"><dt>VOCAB</dt><dd id="pVocab">—</dd></div>
+      <div class="ms-cell"><dt>VAL LOSS</dt><dd id="pVal">—</dd></div>
+      <div class="ms-cell"><dt>VAL PPL</dt><dd id="pPpl">—</dd></div>
+      <div class="ms-cell"><dt>PRETRAIN CORPUS</dt><dd id="pCorpus">—</dd></div>
+      <div class="ms-cell"><dt>CHECKPOINTS</dt><dd id="pCkpt">—</dd></div>
+      <div class="ms-cell wide">
+        <dt>VAL LOSS / STEP</dt>
+        <svg id="lossCurve" viewBox="0 0 600 60" preserveAspectRatio="none"></svg>
+        <span class="ms-note" id="curveNote"></span>
+      </div>
+    </div>
 
-        <div class="statgrid">
-          <div><dt>PARAMETERS</dt><dd id="pParams">—<small>M</small></dd></div>
-          <div><dt>VOCAB</dt><dd id="pVocab">—<small>chars</small></dd></div>
-          <div><dt>VAL LOSS</dt><dd id="pVal">—</dd></div>
-          <div><dt>VAL PPL</dt><dd id="pPpl">—</dd></div>
-        </div>
-
-        <p class="arch" id="archText">Embedding → LSTM(2) → Linear</p>
-
-        <div class="curve">
-          <svg id="lossCurve" viewBox="0 0 600 120" preserveAspectRatio="none"></svg>
-          <span class="cap">VAL LOSS / STEP</span>
-        </div>
-        <div class="legend">
-          <span><i style="background:var(--mint)"></i>val</span>
-          <span><i style="background:var(--amber)"></i>train</span>
-          <span id="curveNote"></span>
-        </div>
-
-        <div class="corpus" id="corpusStats">
-          <div><span>中文长文 / zh articles</span><b id="cz">—</b></div>
-          <div><span>英文长文 / en articles</span><b id="ce">—</b></div>
-          <div><span>对话样本 / dialogue pairs</span><b id="cd">—</b></div>
-          <div><span>训练字符 / stream</span><b id="cs">—</b></div>
-        </div>
-
-        <div class="note">
-          <b>关于重训：</b>预训练是离线产物（scripts/train_lstm.py）。免费实例只有 512MB 内存与 0.1 CPU，
-          不适合在线上重训；如需更新底模，在本地或 Colab 跑完后替换 model/lstm_weights.npz 即可。
-        </div>
+    <div class="live">
+      <div class="live-head">
+        <i class="dot" id="liveDot"></i>
+        <span class="lh-t">LIVE INFERENCE</span>
+        <span class="lh-s" id="liveStatus">IDLE · 等待输入</span>
+        <span class="lh-spacer"></span>
+        <span class="lh-pace">PLAYBACK
+          <button data-pace="0.5">0.5×</button>
+          <button data-pace="1" class="on">1×</button>
+          <button data-pace="4">4×</button>
+          <button data-pace="0">MAX</button>
+        </span>
       </div>
 
-      <div class="panel side">
-        <h3>USER TRAINING <span id="updCount">0 updates</span></h3>
-
-        <div class="step"><b>01</b><span>先向网络提问，看它现在怎么答</span></div>
-        <div class="askrow">
-          <input id="trainQ" placeholder="例如：什么是注意力机制？"/>
-          <button class="mini" id="askBtn">TRY</button>
-        </div>
-        <div class="answerbox" id="modelAnswer"><span class="tag">MODEL OUTPUT</span><i style="color:var(--faint)">尚未提问</i></div>
-
-        <div class="step"><b>02</b><span>写下你的正确答案 —— 它会立刻学</span></div>
-        <textarea class="correctbox" id="correctA" placeholder="在这里写下你认为正确的回答…"></textarea>
-        <div style="display:flex;justify-content:space-between;align-items:center;margin-top:11px">
-          <span class="legend" style="gap:0"><span id="corrLen">0 字</span></span>
-          <button class="mini" id="trainBtn" style="border-color:rgba(231,163,62,.45);color:var(--amber)">提交纠正 / TRAIN</button>
-        </div>
-
-        <div class="delta" id="delta">
-          <div><dt>LOSS BEFORE</dt><dd id="dBefore">—</dd></div>
-          <div class="down"><dt>LOSS AFTER</dt><dd id="dAfter">—</dd></div>
-          <div><dt>CHARS TRAINED</dt><dd id="dPpl">—</dd></div>
+      <div class="live-grid">
+        <div class="live-ctl">
+          <div class="mini-label">PROMPT</div>
+          <textarea id="liveQ" rows="2" placeholder="问它一句，或贴一段文字…" maxlength="200">什么是城市交通？</textarea>
+          <div class="seed-row">
+            <button data-seed="什么是城市交通？">城市交通</button>
+            <button data-seed="为什么气候变化对城市影响这么大？">气候与城市</button>
+            <button data-seed="What is machine learning?">machine learning</button>
+          </div>
+          <button id="runBtn" class="run-btn">RUN THE NETWORK</button>
+          <div class="readouts">
+            <div><dt>STEPS</dt><dd id="lbSteps">0</dd></div>
+            <div><dt>LAST P</dt><dd id="lbP">—</dd></div>
+            <div><dt>ENTROPY</dt><dd id="lbEnt">—</dd></div>
+            <div><dt>WALL</dt><dd id="lbMs">—</dd></div>
+          </div>
+          <p class="mini-note">
+            i/f/g/o 是每层 256 个单元里抽的 16 个代表点。播放速度只影响你看到的速度，计算是全速一次性跑完的。
+          </p>
         </div>
 
-        <div class="step" style="margin-top:22px"><b>03</b><span>改进后的回答（同一问题重新生成）</span></div>
-        <div class="answerbox" id="afterAnswer"><span class="tag">AFTER TRAINING</span><i style="color:var(--faint)">等待一次纠正</i></div>
+        <div class="live-tape">
+          <div class="tape-head">
+            <span>STEP TAPE</span>
+            <span id="tapeCount">0 steps</span>
+          </div>
+          <div class="tape-body" id="tape">
+            <div class="tape-empty" id="tapeEmpty">
+              <b>等待一次前向。</b>
+              按下 RUN 之后，这里会从 prompt 的第一个字开始，一行一行往下长 ——
+              每个字后面跟着它被读进去时门的开合、以及它作为下一个字被选中的概率。
+            </div>
+          </div>
+        </div>
 
-        <div class="hist" id="hist"></div>
-
-        <div class="note">
-          <b>持久化：</b>纠错记录写入 <code style="color:var(--ink-2)">data/user_corrections.json</code>，
-          调整后的输出投影权重存为 <code style="color:var(--ink-2)">adapted_out_W.npy</code>。
-          Render 免费实例默认是临时磁盘，重新部署会清空；挂载 Disk 后把 LSTM_DATA_DIR 指过去即可长期保存。
+        <div class="live-side">
+          <div class="panel-sm">
+            <div class="mini-label">GATE MAP <i id="gateStep">step —</i></div>
+            <div class="gate-map" id="gateMap"></div>
+            <div class="gate-scale"><span>0</span><span>.5</span><span>1</span></div>
+          </div>
+          <div class="panel-sm">
+            <div class="mini-label">NEXT CHAR · TOP 10 <em style="font:inherit;color:var(--faint);letter-spacing:.04em">Δ logit</em></div>
+            <div class="topk" id="topk"></div>
+          </div>
+          <div class="panel-sm">
+            <div class="mini-label">STATE ‖h‖ / ‖c‖</div>
+            <svg id="spark" class="spark" viewBox="0 0 220 62" preserveAspectRatio="none"></svg>
+          </div>
         </div>
       </div>
     </div>
+
+    <div class="ut">
+      <div class="ut-head">
+        <span>USER TRAINING</span>
+        <span id="updCount">0 updates</span>
+      </div>
+      <div class="ut-grid">
+        <div class="ut-col">
+          <div class="step"><b>01</b><span>它现在怎么答（上面 tape 的最后几行）</span></div>
+          <div class="answerbox" id="modelAnswer"><span class="tag">MODEL OUTPUT</span><i style="color:var(--faint)">按 RUN 跑一次</i></div>
+        </div>
+        <div class="ut-col">
+          <div class="step"><b>02</b><span>写下你的正确答案，它会立刻学</span></div>
+          <textarea class="correctbox" id="correctA" placeholder="在这里写下你认为正确的回答…"></textarea>
+          <div class="ut-actions">
+            <span class="corr-len" id="corrLen">0 字</span>
+            <button class="mini accent" id="trainBtn">提交纠正 / TRAIN</button>
+          </div>
+          <div class="delta" id="delta">
+            <div><dt>LOSS BEFORE</dt><dd id="dBefore">—</dd></div>
+            <div class="down"><dt>LOSS AFTER</dt><dd id="dAfter">—</dd></div>
+            <div><dt>CHARS TRAINED</dt><dd id="dPpl">—</dd></div>
+          </div>
+        </div>
+        <div class="ut-col">
+          <div class="step"><b>03</b><span>改进后的回答（同一问题重新跑一遍）</span></div>
+          <div class="answerbox" id="afterAnswer"><span class="tag">AFTER TRAINING</span><i style="color:var(--faint)">等待一次纠正</i></div>
+          <div class="hist" id="hist"></div>
+        </div>
+      </div>
+      <div class="note">
+        <b>持久化：</b>纠错写入 <code>data/user_corrections.json</code>，调整后的输出投影存为 <code>adapted_out_W.npy</code>。
+        Render 免费实例是临时磁盘，重新部署会清空；要长期保留需挂 Disk 并把 <code>LSTM_DATA_DIR</code> 指过去。
+      </div>
+    </div>
   </section>
-</main>
 
 <!-- ============================ INSPECTOR ============================ -->
 <aside id="inspector" aria-hidden="true">
@@ -213,6 +257,6 @@
   </div>
 </aside>
 
-<script src="/static/app.js?v=20261122a"></script>
+<script src="/static/app.js?v=20261122o"></script>
 </body>
 </html>

@@ -51,6 +51,88 @@ class TinyLSTM:
             self.meta = json.load(open(mp, encoding="utf-8"))
         self.fire_count = 0
         self.adapt_stats = {"updates": 0, "last_loss_before": None, "last_loss_after": None}
+        # sampled units for the gate heat map in the live-inference view
+        self.units = np.linspace(0, self.H - 1, 16).astype(int)
+
+    # ------------------------------------------------------- detailed forward
+    def step_detailed(self, idx, state):
+        """One character through both layers, returning per-layer gate data.
+
+        Used only by the live-training view, so it can afford to be verbose:
+        every layer hands back its four gate means plus 16 sampled units of
+        i/f/g/o, and the norms of h and c.
+        """
+        x = self.emb[idx]
+        det = []
+        new_state = []
+        for li, (W, U, b) in enumerate(self.layers):
+            h_prev, c_prev = state[li]
+            g = W @ x + U @ h_prev + b
+            H = self.H
+            i = _sigmoid(g[:H])
+            f = _sigmoid(g[H:2 * H])
+            gg = np.tanh(g[2 * H:3 * H])
+            o = _sigmoid(g[3 * H:4 * H])
+            c = f * c_prev + i * gg
+            h = o * np.tanh(c)
+            u = self.units
+            det.append({
+                "mean": [round(float(i.mean()), 3), round(float(f.mean()), 3),
+                         round(float(gg.mean()), 3), round(float(o.mean()), 3)],
+                "u": [[round(float(v), 2) for v in arr[u]] for arr in (i, f, gg, o)],
+                "h": round(float(np.linalg.norm(h)), 2),
+                "c": round(float(np.linalg.norm(c)), 2),
+            })
+            new_state.append((h, c))
+            x = h
+        return new_state, det
+
+    def stream(self, prompt, max_new=120, temp=0.55, top_k=42, lang="zh",
+               blocked=None, k_show=10):
+        """Yield one dict per character, so the UI can watch the network work."""
+        ids = [self.stoi.get(c, self.unk) for c in prompt]
+        st = self.zero_state()
+        for k, i in enumerate(ids):
+            st, det = self.step_detailed(i, st)
+            yield {"t": "enc", "i": k, "ch": self.itos[i], "layers": det}
+        stops = STOP_ZH if lang == "zh" else STOP_EN
+        if blocked is None and lang == "en":
+            blocked = [i for i, c in enumerate(self.itos) if ord(c[0]) > 127]
+        produced = []
+        for step in range(max_new):
+            h = st[-1][0]
+            lg = self.logits(h)
+            pre = ids[-1] if ids else self.unk
+            idx, probs, full, z0 = self._sample(lg, temp, top_k, ids, blocked, with_full=True)
+            ch = self.itos[idx]
+            topn = np.argsort(-full)[:k_show]
+            ent = float(-(full * np.log(full + 1e-12)).sum())
+            ev = {
+                "t": "gen", "i": step, "ch": ch, "pin": self.itos[pre],
+                "p": round(float(full[idx]), 6), "ent": round(ent, 3),
+                "top": [[self.itos[j], round(float(full[j]), 6), round(float(z0[j]), 2)] for j in topn],
+                "hn": round(float(np.linalg.norm(h)), 2),
+            }
+            produced.append(ch)
+            ids.append(idx)
+            st, det = self.step_detailed(idx, st)
+            ev["layers"] = det
+            yield ev
+            if "".join(produced[-len(stops):]) == stops:
+                produced = produced[:-len(stops)]
+                break
+            joined = "".join(produced)
+            if len(joined) >= 26 and sum(1 for c in joined if c in "。！？") >= 2:
+                break
+            if lang == "en":
+                if len(joined) >= 60 and sum(joined.count(c) for c in ".!?") >= 2:
+                    break
+            if any(k in "".join(produced[-8:]) for k in ("\n用户", "\nUser", "【中文】", "【English】")):
+                break
+        text = "".join(produced)
+        for s in (STOP_ZH, STOP_EN):
+            text = text.replace(s, "")
+        yield {"t": "done", "text": text.strip(), "steps": len(produced)}
 
     # ------------------------------------------------------------------ core
     def zero_state(self):
@@ -89,22 +171,27 @@ class TinyLSTM:
         return self.out_W @ h
 
     # --------------------------------------------------------------- sampling
-    def _sample(self, logits, temp, top_k, recent, blocked=None):
-        z = logits.astype(np.float64) / max(temp, 0.05)
+    def _sample(self, logits, temp, top_k, recent, blocked=None, with_full=False):
+        z0 = logits.astype(np.float64)
         if blocked is not None and len(blocked):
-            z[blocked] = -1e9
+            z0[blocked] = -1e9
         # only the last few generated chars get a light penalty — penalising the
         # whole prompt poisons common characters and produces gibberish.
         for ch in set(recent[-3:]):
             if 0 <= ch < self.V:
-                z[ch] -= 0.65
+                z0[ch] -= 0.65
+        # display distribution at T=1 (the model's own confidence); sampling
+        # below uses the requested temperature, which sharpens it further.
+        full = _softmax(z0)
+        z = z0 / max(temp, 0.05)
         if top_k:
             keep = np.argpartition(-z, min(top_k, self.V - 1))[:top_k]
             mask = np.full_like(z, -1e9)
             mask[keep] = z[keep]
             z = mask
         probs = _softmax(z)
-        return int(np.random.choice(self.V, p=probs)), probs
+        idx = int(np.random.choice(self.V, p=probs))
+        return (idx, probs, full, z0) if with_full else (idx, probs)
 
     def generate(self, prompt, max_new=180, temp=0.78, top_k=42, blocked=None,
                  repeat_penalty=True, trace=True, lang="zh"):
