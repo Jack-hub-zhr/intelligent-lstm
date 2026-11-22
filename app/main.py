@@ -8,6 +8,13 @@ import threading
 import time
 from pathlib import Path
 
+# Cheap instances (Render free = ~0.1 vCPU) get destroyed by BLAS thread storms:
+# a 2-core laptop runs the same forward pass in 40ms, but 8 threads fighting over
+# a fraction of a core makes it look like a hang. Pin every pool to one thread.
+for _k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
+           "NUMEXPR_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
+    os.environ.setdefault(_k, "1")
+
 import numpy as np
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, JSONResponse
@@ -205,7 +212,9 @@ def chat(inp: ChatIn):
         raise HTTPException(400, "empty message")
     lang = detect_lang(q)
     with LOCK:
+        t_start = time.perf_counter()
         hit, score = memory.best(q, lang)
+        t_kb = time.perf_counter()
         seed = seed_prefix(hit["a"], lang) if hit else ""
         if lang == "zh":
             prompt = f"用户：{q}\n助手：{seed}"
@@ -220,6 +229,7 @@ def chat(inp: ChatIn):
             # score the *continuation* on its own: the seed always looks good, so
             # scoring the joined string would hide a drifting continuation.
             cands.append((score_candidate(tail_, q, hit, lang), tail_, tr_, ms_))
+        t_gen = time.perf_counter()
         best_score, tail, trace, ms = max(cands, key=lambda c: c[0])
         mode = "lstm"
         if hit and best_score < (1.05 if lang == 'zh' else 3.10):
@@ -230,6 +240,8 @@ def chat(inp: ChatIn):
             answer, mode = hit["a"][:240], "memory"
         if not answer:
             answer = "……" if lang == "zh" else "..."
+        print(f"[chat] lang={lang} chars={len(q)} kb={int((t_kb - t_start) * 1000)}ms "
+              f"gen3={int((t_gen - t_kb) * 1000)}ms steps={len(trace)} mode={mode}", flush=True)
     return {
         "answer": answer,
         "lang": lang,
