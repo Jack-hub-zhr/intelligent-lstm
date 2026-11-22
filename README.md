@@ -162,3 +162,14 @@ python3 scripts/keepalive.py --once             # 给系统 cron 用
   这就是为什么后端加了 `kb.py` 检索，用相关开头引导采样 —— 它提高相关性，但不会凭空变出事实。
 * 用户训练只更新输出投影（窄但真实）。要让模型整体变聪明，需要重新跑预训练。
 * 免费实例 0.1 CPU，单次回答 40–90ms（3 次采样择优）；冷启动首次可能 1–2s。
+
+---
+
+## 10. 部署记录与踩坑
+
+- 线上已在 Render 免费实例（Singapore, `--workers 1`）跑通，`/api/health`、`/api/chat`、`/api/train/correct` 全部 200。
+- **踩过的坑：第一次部署后 `/api/chat` 在 30 秒被代理掐断、容器重启，而本地同代码只要 40–90ms。**
+  原因是 Render 免费实例只有约 0.1 vCPU，numpy 的 BLAS 默认按宿主核数开线程，多线程抢不到核反而把一次前向拖成几十秒。
+  修法：在 `app/main.py` 里于 import numpy **之前** 把 `OMP/OPENBLAS/MKL/NUMEXPR/VECLIB_NUM_THREADS` 全部钉成 1，
+  同时在 Render 的环境变量里也设一遍。修完线上单次回答 2.6–3.0s（其中模型 0.3–0.5s，其余是冷启动/网络）。
+- 免费实例的磁盘是临时的，用户纠错数据在重新部署后会清空；要长期保存需挂 Disk 并把 `LSTM_DATA_DIR` 指过去。
