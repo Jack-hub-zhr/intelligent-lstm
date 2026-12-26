@@ -16,9 +16,12 @@ for _k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
     os.environ.setdefault(_k, "1")
 
 import numpy as np
-import keepalive
+try:  # 作为 app 包的一部分加载（uvicorn app.main:app）
+    from .keepalive import start as start_keepalive
+except ImportError:  # 以脚本方式运行（python app/main.py）
+    from keepalive import start as start_keepalive
 
-keepalive.start()
+start_keepalive()
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
